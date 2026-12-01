@@ -2622,17 +2622,17 @@ function renderManualJornadas() {
           <div class="manual-partido-teams">
             <div class="manual-partido-vs">
               <span>${nombreEq(p.local)}</span>
-              <span class="vs">VS</span>
-              <span>${nombreEq(p.visitante)}</span>
+              ${p.estado === 'bye' && !p.visitante ? `<span class="vs">pasa directo</span>` : `<span class="vs">VS</span>
+              <span>${nombreEq(p.visitante)}</span>`}
             </div>
             ${p.estado === 'terminado' ? `<div style="font-size:11px;color:var(--green);margin-top:3px">✓ Finalizado</div>` : 
               p.estado === 'en-curso' ? `<div style="font-size:11px;color:var(--acc);margin-top:3px">🔴 En curso</div>` : ''}
           </div>
           <div class="manual-partido-edit">✏️</div>
         </div>`).join('')}
-      <div class="manual-add-partido" onclick="nuevoPartidoEnJornada('${nombre}')">
+      ${torneoActual.formato === 'doble_eliminacion' ? '' : `<div class="manual-add-partido" onclick="nuevoPartidoEnJornada('${nombre}')">
         ＋ Agregar partido a esta jornada
-      </div>
+      </div>`}
     </div>`).join('');
 }
 
@@ -2672,15 +2672,17 @@ function abrirModalPartido(partidoId, jornadaNombre) {
   // Poblar selects de equipos
   const equipos = torneoActual.equipos;
   const opts = equipos.map(e => `<option value="${e.id}">${e.nombre}</option>`).join('');
+  const p = partidoId ? torneoActual.partidos.find(x => x.id === partidoId) : null;
+  // En la doble eliminación se puede dejar a una dupla «pasa directo» (sin rival) en esa ronda
+  const esDE = !!(p && p.bracketDE && p.bracketDE !== 'grandfinal');
   document.getElementById('mp-local').innerHTML = opts;
-  document.getElementById('mp-visitante').innerHTML = opts;
+  document.getElementById('mp-visitante').innerHTML = (esDE ? '<option value="">— Pasa directo (sin rival) —</option>' : '') + opts;
 
   // Rellenar campos si es edición
-  const p = partidoId ? torneoActual.partidos.find(x => x.id === partidoId) : null;
   document.getElementById('mp-jornada').value = p ? (p.fase || `Jornada ${p.jornada}`) : jornadaNombre;
   if (p) {
     document.getElementById('mp-local').value = p.local;
-    document.getElementById('mp-visitante').value = p.visitante;
+    document.getElementById('mp-visitante').value = p.visitante || '';
   } else {
     // Default: primer equipo vs segundo equipo (si hay)
     if (equipos.length >= 2) {
@@ -2689,7 +2691,7 @@ function abrirModalPartido(partidoId, jornadaNombre) {
     }
   }
 
-  document.getElementById('mp-delete-btn').style.display = partidoId ? 'flex' : 'none';
+  document.getElementById('mp-delete-btn').style.display = partidoId && !esDE ? 'flex' : 'none';  // en la doble eliminación borrar dejaría a duplas fuera
   document.getElementById('mp-save-btn').textContent = partidoId ? 'Guardar cambios' : 'Agregar partido';
   document.getElementById('modal-partido-manual').style.display = 'flex';
 }
@@ -2707,9 +2709,12 @@ function guardarPartidoManual() {
 
   if (localId === visitId) { toast('Un equipo no puede jugar contra sí mismo'); return; }
 
-  if (manualEditandoId) {
+  const pEdit = manualEditandoId ? torneoActual.partidos.find(x => x.id === manualEditandoId) : null;
+  if (pEdit && pEdit.bracketDE && pEdit.bracketDE !== 'grandfinal') {
+    if (!editarPartidoDE(pEdit, localId, visitId || null, jornadaVal)) return;
+  } else if (manualEditandoId) {
     // Editar partido existente
-    const p = torneoActual.partidos.find(x => x.id === manualEditandoId);
+    const p = pEdit;
     if (p && p.estado === 'pendiente') {
       p.local = localId;
       p.visitante = visitId;
@@ -2733,6 +2738,59 @@ function guardarPartidoManual() {
   cerrarModalPartido();
   renderManualJornadas();
   toast('Partido guardado ✓');
+}
+
+// ── Editar un partido de la doble eliminación (1-dic-2026) ────────────
+// Solo se mueven duplas DENTRO de la misma ronda: si eliges una que ya está en otro partido de esa ronda, las dos se
+// intercambian (la que sale de este partido ocupa su sitio). Así nadie se pierde ni juega dos veces.
+function editarPartidoDE(p, localId, visitId, fase) {
+  if (p.estado !== 'pendiente' && p.estado !== 'bye') { toast('No se puede editar un partido ya iniciado'); return false; }
+  const de = torneoActual.deState;
+  const lista = p.bracketDE === 'upper' ? de.upper : de.lower;
+  const ri = lista.findIndex(r => r.includes(p.id));
+  if (ri < 0) { toast('Este partido no se puede cambiar'); return false; }
+  if (ri < lista.length - 1) { toast('Ya se armó la ronda siguiente: este partido ya no se puede cambiar'); return false; }
+  const ronda = lista[ri].map(id => torneoActual.partidos.find(x => x.id === id)).filter(Boolean);
+  const antes = [p.local, p.visitante].filter(Boolean);
+  const ahora = [localId, visitId].filter(Boolean);
+  const entran = ahora.filter(id => !antes.includes(id));
+  const salen = antes.filter(id => !ahora.includes(id));
+  // Comprobar primero, sin tocar nada
+  for (const id of entran) {
+    const q = ronda.find(x => x !== p && (x.local === id || x.visitante === id));
+    if (!q) { toast(`${nombreEq(id)} no juega en esta ronda`); return false; }
+    if (q.estado !== 'pendiente' && q.estado !== 'bye') { toast(`${nombreEq(id)} ya jugó en esta ronda`); return false; }
+  }
+  const normalizar = (q) => {
+    const eqs = [q.local, q.visitante].filter(Boolean);
+    q.local = eqs[0] || null; q.visitante = eqs[1] || null;
+    if (q.visitante) { q.estado = 'pendiente'; q.ganador = null; } else { q.estado = 'bye'; q.ganador = q.local; }
+  };
+  // Intercambio: cada dupla que entra deja su sitio a una de las que salen (o lo deja vacío)
+  const quitar = [];
+  entran.forEach(id => {
+    const q = ronda.find(x => x !== p && (x.local === id || x.visitante === id));
+    const sustituta = salen.shift() || null;
+    if (q.local === id) q.local = sustituta; else q.visitante = sustituta;
+    normalizar(q);
+    if (!q.local) quitar.push(q.id);
+  });
+  // Si sobra alguna (p. ej. se dejó a este partido sin rival), pasa directo en esta ronda
+  salen.forEach(id => {
+    const bye = { id: uid(), local: id, visitante: null, estado: 'bye', ganador: id, sets: [], duracion: null,
+      statsJugadores: {}, fase: p.fase, rondaDE: p.rondaDE, bracketDE: p.bracketDE, matchIdx: lista[ri].length };
+    torneoActual.partidos.push(bye);
+    lista[ri].push(bye.id);
+  });
+  if (quitar.length) {
+    torneoActual.partidos = torneoActual.partidos.filter(x => !quitar.includes(x.id));
+    lista[ri] = lista[ri].filter(id => !quitar.includes(id));
+  }
+  p.local = localId; p.visitante = visitId;
+  normalizar(p);
+  p.fase = fase; delete p.jornada;
+  verificarAvanceDE();
+  return true;
 }
 
 // ── Eliminar partido desde modal ──────────────────────────────────────
@@ -3607,161 +3665,144 @@ function generarDobleEliminacion(equipos) {
     ...extra
   });
 
-  const seeds = [...equipos];
-  // Redondear a potencia de 2
-  const pot2 = Math.pow(2, Math.ceil(Math.log2(seeds.length)));
-  // Rellenar con byes
-  while(seeds.length < pot2) seeds.push(null);
-
-  // Upper Bracket Ronda 1: emparejamiento clásico (1 vs último, 2 vs penúltimo...)
-  const upperR1 = [];
-  for(let i = 0; i < pot2/2; i++) {
-    const a = seeds[i];
-    const b = seeds[pot2-1-i];
-    const p = mkP(a ? a.id : null, b ? b.id : null, {
-      fase: 'Upper — Ronda 1', rondaDE: 1, bracketDE: 'upper', matchIdx: i
-    });
-    if(!a) { p.estado='bye'; p.ganador=b.id; p.local=b.id; p.visitante=null; }
-    if(!b) { p.estado='bye'; p.ganador=a.id; }
-    upperR1.push(p);
+  // Upper Ronda 1 (1-dic-2026, pedido de El Grillo): SIN rellenar hasta 8, 16…: con 6 duplas, 3 partidos y nadie
+  // pasa directo. Solo con número impar pasa directo UNA (la primera de la lista de siembra). Emparejamiento clásico
+  // entre las que juegan (1.ª vs última, 2.ª vs penúltima…). Todo se puede cambiar a mano en «Organizar torneo».
+  const seeds = equipos.map(e => e.id);
+  const pares = [];
+  const juegan = seeds.length % 2 ? seeds.slice(1) : seeds;
+  for(let i = 0; i < juegan.length/2; i++) pares.push([juegan[i], juegan[juegan.length-1-i]]);
+  if(seeds.length % 2) pares.push([seeds[0], null]);
+  const upperR1 = pares.map(([a, b], i) => {
+    const p = mkP(a, b, { fase: 'Upper — Ronda 1', rondaDE: 1, bracketDE: 'upper', matchIdx: i });
     torneoActual.partidos.push(p);
-  }
+    return p;
+  });
   torneoActual.deState.upper.push(upperR1.map(p=>p.id));
   torneoActual.deState.upperRondaActual = 1;
   torneoActual.deState.lowerRondaActual = 0;
+  torneoActual.deState.absorbido = 0;
+}
+
+// Diferencia de puntos de la última vez que jugó esa dupla (sin contar los «pasa directo»)
+function difUltimoPartidoDE(id) {
+  const jugados = torneoActual.partidos.filter(p => p.estado === 'terminado' && p.visitante && (p.local === id || p.visitante === id));
+  const p = jugados[jugados.length - 1];
+  if (!p) return -Infinity;
+  const d = (p.sets || []).reduce((s, x) => s + (x.local - x.visitante), 0);
+  return p.local === id ? d : -d;
+}
+
+// Empareja una lista de duplas en orden (1.ª vs 2.ª, 3.ª vs 4.ª…). Si son impares, pasa directo la que ganó su último
+// partido con MÁS diferencia de puntos (la que lo tuvo más fácil se premia); con empate, la primera de la lista.
+function emparejarDE(ids) {
+  const lista = [...ids];
+  let bye = null;
+  if (lista.length % 2) {
+    let mejor = 0, mejorDif = -Infinity;
+    lista.forEach((id, i) => { const d = difUltimoPartidoDE(id); if (d > mejorDif) { mejorDif = d; mejor = i; } });
+    bye = lista.splice(mejor, 1)[0];
+  }
+  const pares = [];
+  for (let i = 0; i + 1 < lista.length; i += 2) pares.push([lista[i], lista[i + 1]]);
+  if (bye) pares.push([bye, null]);
+  return pares;
 }
 
 // ── Verificar y avanzar bracket de doble eliminación ─────────────
 function verificarAvanceDE() {
   if (!torneoActual || torneoActual.formato !== 'doble_eliminacion') return false;
   const de = torneoActual.deState;
-  if (!de) return false;
+  if (!de || de.grandFinal) return false;  // la Gran Final es 1 solo partido: quien la gana es campeón
 
+  // 1-dic-2026: reescrito. Antes, con un número de duplas que no era 4, 8, 16… se perdía una dupla (3 ganadores → 1
+  // partido y la tercera desaparecía) y el cuadro de perdedores se armaba con partidos sin terminar.
+  // Ahora: el cuadro de ganadores avanza cuando termina su ronda (si quedan impares, pasa directo la que ganó con más
+  // diferencia de puntos). El de perdedores, cuando termina la suya: si le quedan más duplas que las que van a bajar
+  // de la siguiente ronda de ganadores, juegan entre ellas; si no, espera a que bajen y las cruza con ellas.
+  const P = id => torneoActual.partidos.find(p => p.id === id);
+  const hecho = p => p.estado === 'terminado' || p.estado === 'bye';
+  const perdedorDe = p => p.ganador === p.local ? p.visitante : p.local;
   const mkP = (loc, vis, extra={}) => ({
     id: uid(), local: loc, visitante: vis||null,
     estado: (loc && vis) ? 'pendiente' : 'bye',
-    ganador: (!vis && loc) ? loc : ((!loc && vis) ? vis : null),
+    ganador: (loc && vis) ? null : (loc || vis),
     sets: [], duracion: null, statsJugadores: {},
     ...extra
   });
+  const rondaPs = ids => (ids || []).map(P).filter(Boolean);
+  const perdedoresDeRonda = ids => rondaPs(ids).filter(p => p.estado === 'terminado' && p.visitante).map(perdedorDe);
 
-  // Obtener partidos de la ronda upper actual
-  const upperActual = de.upper[de.upperRondaActual - 1] || [];
-  const lowerActual = de.lower[de.lowerRondaActual - 1] || [];
-
-  const upperPartidos = upperActual.map(id => torneoActual.partidos.find(p=>p.id===id)).filter(Boolean);
-  const lowerPartidos = lowerActual.map(id => torneoActual.partidos.find(p=>p.id===id)).filter(Boolean);
-
-  const upperDone = upperPartidos.length > 0 && upperPartidos.every(p=>p.estado==='terminado'||p.estado==='bye');
-  const lowerDone = lowerPartidos.length === 0 || lowerPartidos.every(p=>p.estado==='terminado'||p.estado==='bye');
-
-  // Gran Final
-  if (de.grandFinal) {
-    const gf = torneoActual.partidos.find(p=>p.id===de.grandFinal);
-    // Gran Final: 1 solo partido, quien gane es campeón (sin revancha)
-    if (gf && gf.estado==='terminado') { return false; }
-    return false;
+  // Torneos empezados antes de este cambio: cuántas rondas de ganadores ya bajaron sus perdedores
+  if (typeof de.absorbido !== 'number') {
+    const enLower = new Set(de.lower.flat().map(P).filter(Boolean).flatMap(p => [p.local, p.visitante]));
+    de.absorbido = 0;
+    while (de.absorbido < de.upper.length && hechosTodos(rondaPs(de.upper[de.absorbido])) &&
+           perdedoresDeRonda(de.upper[de.absorbido]).every(id => enLower.has(id))) de.absorbido++;
   }
-
-  // Verificar si hay solo 1 equipo en upper y 1 en lower → Gran Final
-  const upperGanadores = upperPartidos.map(p=>p.ganador).filter(Boolean);
-  const lowerGanadores = lowerPartidos.map(p=>p.ganador).filter(Boolean);
-
-  if (upperGanadores.length === 1 && lowerGanadores.length === 1 && upperDone && lowerDone) {
-    de.upperWinner = upperGanadores[0];
-    de.lowerWinner = lowerGanadores[0];
-    const gf = mkP(de.upperWinner, de.lowerWinner, {
-      fase: 'Gran Final', bracketDE: 'grandfinal'
-    });
-    torneoActual.partidos.push(gf);
-    de.grandFinal = gf.id;
-    LS.save(); return true;
-  }
+  function hechosTodos(ps) { return ps.length > 0 && ps.every(hecho); }
 
   let generado = false;
+  const nuevaRonda = (bracket, pares) => {
+    const lista = bracket === 'upper' ? de.upper : de.lower;
+    const n = lista.length + 1;
+    const ids = pares.map(([a, b], i) => {
+      const p = mkP(a, b, { fase: (bracket === 'upper' ? 'Upper' : 'Lower') + ' — Ronda ' + n, rondaDE: n, bracketDE: bracket, matchIdx: i });
+      torneoActual.partidos.push(p);
+      return p.id;
+    });
+    lista.push(ids);
+    if (bracket === 'upper') de.upperRondaActual = n; else de.lowerRondaActual = n;
+    generado = true;
+  };
 
-  // Avanzar Upper si está completo
-  if (upperDone && upperGanadores.length >= 2) {
-    // Verificar que no existe ya la siguiente ronda upper
-    if (!de.upper[de.upperRondaActual]) {
-      const nextRonda = de.upperRondaActual + 1;
-      const nuevosUpper = [];
-      // Emparejar ganadores: primero vs segundo, etc.
-      for(let i=0; i<Math.floor(upperGanadores.length/2); i++) {
-        const p = mkP(upperGanadores[i*2], upperGanadores[i*2+1], {
-          fase: 'Upper — Ronda ' + nextRonda,
-          rondaDE: nextRonda, bracketDE: 'upper', matchIdx: i
-        });
-        nuevosUpper.push(p);
-        torneoActual.partidos.push(p);
+  // ── Cuadro de ganadores
+  const ultimaG = rondaPs(de.upper[de.upper.length - 1]);
+  const vivosG = ultimaG.map(p => p.ganador).filter(Boolean);
+  if (hechosTodos(ultimaG) && vivosG.length >= 2) nuevaRonda('upper', emparejarDE(vivosG));
+  const ultimaG2 = rondaPs(de.upper[de.upper.length - 1]);
+  const campeonG = (ultimaG2.length === 1 && hechosTodos(ultimaG2) && ultimaG2[0].visitante) ? ultimaG2[0].ganador : null;
+
+  // ── Cuadro de perdedores (puede dar varios pasos seguidos, p. ej. cuando una ronda deja a una sola dupla)
+  for (let vuelta = 0; vuelta < 20; vuelta++) {
+    const ultimaP = rondaPs(de.lower[de.lower.length - 1]);
+    if (ultimaP.length && !ultimaP.every(hecho)) break;
+    const derrotas = {};
+    torneoActual.partidos.forEach(p => {
+      if (p.estado === 'terminado' && p.visitante && (p.bracketDE === 'upper' || p.bracketDE === 'lower')) {
+        const l = perdedorDe(p); derrotas[l] = (derrotas[l] || 0) + 1;
       }
-      de.upper.push(nuevosUpper.map(p=>p.id));
-      de.upperRondaActual = nextRonda;
+    });
+    const enJuego = new Set(torneoActual.partidos.filter(p => !hecho(p)).flatMap(p => [p.local, p.visitante]));
+    // Las que ya están en el cuadro de perdedores esperando rival (sin contar las que aún no han «bajado»)
+    const sinBajar = new Set();
+    for (let r = de.absorbido; r < de.upper.length; r++) perdedoresDeRonda(de.upper[r]).forEach(id => sinBajar.add(id));
+    const orden = [...ultimaP.map(p => p.ganador), ...torneoActual.equipos.map(e => e.id)];
+    const esperan = [...new Set(orden)].filter(id => id && derrotas[id] === 1 && !enJuego.has(id) && !sinBajar.has(id));
 
-      // Los perdedores del upper caen al lower
-      const perdedoresUpper = upperPartidos
-        .filter(p=>p.estado==='terminado')
-        .map(p => p.local===p.ganador ? p.visitante : p.local)
-        .filter(Boolean);
-
-      if (perdedoresUpper.length > 0) {
-        // Lower Ronda: perdedores upper vs ganadores lower anterior (o entre ellos)
-        const lowerRondaNum = de.lowerRondaActual + 1;
-        const nuevosLower = [];
-
-        // Si ya hay ganadores de lower, cruzar con perdedores de upper
-        if (lowerGanadores.length >= perdedoresUpper.length) {
-          for(let i=0; i<perdedoresUpper.length; i++) {
-            const p = mkP(perdedoresUpper[i], lowerGanadores[i], {
-              fase: 'Lower — Ronda ' + lowerRondaNum,
-              rondaDE: lowerRondaNum, bracketDE: 'lower'
-            });
-            nuevosLower.push(p);
-            torneoActual.partidos.push(p);
-          }
-        } else {
-          // Primera ronda del lower: perdedores entre sí
-          for(let i=0; i<Math.floor(perdedoresUpper.length/2); i++) {
-            const p = mkP(perdedoresUpper[i*2], perdedoresUpper[i*2+1], {
-              fase: 'Lower — Ronda ' + lowerRondaNum,
-              rondaDE: lowerRondaNum, bracketDE: 'lower'
-            });
-            nuevosLower.push(p);
-            torneoActual.partidos.push(p);
-          }
-          if(perdedoresUpper.length % 2 === 1) {
-            const bye = mkP(perdedoresUpper[perdedoresUpper.length-1], null, {
-              fase: 'Lower — Ronda ' + lowerRondaNum,
-              rondaDE: lowerRondaNum, bracketDE: 'lower'
-            });
-            nuevosLower.push(bye);
-            torneoActual.partidos.push(bye);
-          }
-        }
-        de.lower.push(nuevosLower.map(p=>p.id));
-        de.lowerRondaActual = lowerRondaNum;
-      }
+    const U = de.upper[de.absorbido];
+    const bajaran = U ? rondaPs(U).filter(p => p.visitante).length : 0;
+    if (U && esperan.length <= bajaran) {
+      if (!hechosTodos(rondaPs(U))) break;  // esperar a que termine esa ronda de ganadores
+      const bajan = perdedoresDeRonda(U);
+      de.absorbido++;
+      const todas = [...esperan, ...bajan];
+      if (todas.length < 2) continue;  // una sola dupla: espera a la siguiente que baje
+      const pares = (esperan.length && esperan.length === bajan.length)
+        ? esperan.map((s, i) => [s, bajan[bajan.length - 1 - i]])
+        : emparejarDE(todas);
+      nuevaRonda('lower', pares);
+      break;
+    }
+    if (esperan.length >= 2) { nuevaRonda('lower', emparejarDE(esperan)); break; }
+    if (!U && esperan.length === 1 && campeonG) {
+      de.upperWinner = campeonG; de.lowerWinner = esperan[0];
+      const gf = mkP(campeonG, esperan[0], { fase: 'Gran Final', bracketDE: 'grandfinal' });
+      torneoActual.partidos.push(gf);
+      de.grandFinal = gf.id;
       generado = true;
     }
-  }
-
-  // Avanzar Lower si está completo y hay suficientes para la siguiente ronda
-  if (lowerDone && lowerGanadores.length >= 2) {
-    if (!de.lower[de.lowerRondaActual]) {
-      const lowerRondaNum = de.lowerRondaActual + 1;
-      const nuevosLower = [];
-      for(let i=0; i<Math.floor(lowerGanadores.length/2); i++) {
-        const p = mkP(lowerGanadores[i*2], lowerGanadores[i*2+1], {
-          fase: 'Lower — Ronda ' + lowerRondaNum,
-          rondaDE: lowerRondaNum, bracketDE: 'lower'
-        });
-        nuevosLower.push(p);
-        torneoActual.partidos.push(p);
-      }
-      de.lower.push(nuevosLower.map(p=>p.id));
-      de.lowerRondaActual = lowerRondaNum;
-      generado = true;
-    }
+    break;
   }
 
   if (generado) { LS.save(); return true; }

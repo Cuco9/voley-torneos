@@ -1,4 +1,4 @@
-const CACHE = 'voleytorneo-v3';
+const CACHE = 'voleytorneo-v4';
 const FILES = [
   './',
   './index.html',
